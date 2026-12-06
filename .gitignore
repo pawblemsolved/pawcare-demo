@@ -1,0 +1,10 @@
+/.local/
+/.wrangler/
+/worker/.wrangler/
+/dist/
+/node_modules/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.dev.vars.example

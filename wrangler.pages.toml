@@ -1,0 +1,7 @@
+name = "pawcare-demo"
+compatibility_date = "2026-12-06"
+pages_build_output_dir = "./dist"
+
+[[services]]
+binding = "PAWMATE_API"
+service = "pawmate-api"

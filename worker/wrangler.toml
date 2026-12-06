@@ -1,0 +1,23 @@
+name = "pawmate-api"
+main = "./index.mjs"
+compatibility_date = "2026-12-06"
+workers_dev = false
+
+[vars]
+MODE = "production"
+PUBLIC_BASE_URL = "https://REPLACE_WITH_PAWCARE_PAGES_HOST"
+AI_MODEL = ""
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pawmate"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "./migrations"
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "pawmate-private"
+
+# Optional Workers AI setup: uncomment the binding and choose a model supporting chat completions.
+# [ai]
+# binding = "AI"
