@@ -17,9 +17,22 @@ function doPost(e) {
     if (!secretMatches_(config.getProperty('SHEETS_SECRET'), input.secret)) {
       return json_({ok:false, error:'同步密鑰錯誤'});
     }
-    return json_({ok:true, ...readMonth_(input.month, config)});
+    return json_({ok:true, ...versionedMonth_(input.month, config)});
   } catch (error) {
     return json_({ok:false, error:error.message});
+  }
+}
+function versionedMonth_(month, config) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const snapshot = readMonth_(month, config);
+    const key = 'PAWMATE_LAST_SOURCE_VERSION';
+    const source_version = Math.max(Date.now(), Number(config.getProperty(key) || 0) + 1);
+    config.setProperty(key, String(source_version));
+    return {...snapshot, source_version};
+  } finally {
+    lock.releaseLock();
   }
 }
 function readMonth_(month, config) {
@@ -73,7 +86,7 @@ function syncScheduled() {
   for (const target of [stamp, next]) {
     try {
       let data;
-      try { data = readMonth_(target, config); }
+      try { data = versionedMonth_(target, config); }
       catch (error) { data = {month:target, source_error:error.message}; }
       const response = UrlFetchApp.fetch(url, {
         method:'post', contentType:'application/json', headers:{Authorization:'Bearer ' + secret},

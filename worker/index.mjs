@@ -24,8 +24,11 @@ async function login(env,store,req) {
   const hash=await passwordHash(password,staff?.salt || 'missing-staff');
   requireThat(staff?.active && same(staff.password,hash),401,'帳號或密碼不正確');
   const token=id();
-  await store.batch([store.stmt('INSERT INTO sessions VALUES (?,?,?)',await digest(token),user,now()+ttl),
+  const [session]=await store.batch([store.stmt(
+    'INSERT INTO sessions(token,staff_id,expires) SELECT ?,id,? FROM staff WHERE id=? AND active=1 AND salt=? AND password=?',
+    await digest(token),now()+ttl,user,staff.salt,staff.password),
     store.stmt('DELETE FROM sessions WHERE expires<=?',now())]);
+  requireThat(session.meta.changes===1,401,'帳號或密碼已更新，請重新登入');
   return json({id:staff.id,name:staff.name,role:staff.role},200,{'Set-Cookie':cookie(env,token,ttl/1000)});
 }
 async function authenticated(store,req) {
@@ -51,8 +54,10 @@ async function teamUpdate(store,actor,staffId,body) {
   const hash=password ? await passwordHash(password,salt) : old.password;
   await store.batch([
     ...(!active ? [store.guard("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE assigned_to=? AND status='open' UNION SELECT 1 FROM bookings WHERE lead_id=? AND status='confirmed')",staffId,staffId)] : []),
-    store.stmt('INSERT INTO staff VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,role=excluded.role,salt=excluded.salt,password=excluded.password,active=excluded.active',
-      staffId,name,kind,salt,hash,Number(active)),
+    store.stmt(`INSERT INTO staff VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,role=excluded.role,
+      salt=CASE WHEN ? THEN excluded.salt ELSE staff.salt END,
+      password=CASE WHEN ? THEN excluded.password ELSE staff.password END,active=excluded.active`,
+      staffId,name,kind,salt,hash,Number(active),Number(Boolean(password)),Number(Boolean(password))),
     ...(password || !active ? [store.stmt('DELETE FROM sessions WHERE staff_id=?',staffId)] : []),
     bump(store),store.audit(actor.id,'update_staff',staffId),store.resetGuard()
   ]);
@@ -81,7 +86,7 @@ async function sync(env,store,actor,month,provided) {
   try {
     const data=provided ?? await sheetPull(env,store,month);
     requireThat(!data.source_error,400,clean(data.source_error,200) || 'Apps Script 無法讀取班表');
-    return await importShifts(store,actor,month,data.rows);
+    return await importShifts(store,actor,month,data.rows,data.source_version);
   } catch (error) {
     await syncError(store,month,error);
     throw error;
@@ -92,8 +97,17 @@ async function dashboard(env,store,actor,month) {
   const own=privileged?'1':'(t.assigned_to=? OR r.staff_id=?)';
   const args=privileged?[]:[actor.id,actor.id];
   const [bookings,tasks,shifts,syncStatus,team,drafts,audit,config] = await Promise.all([
-    privileged ? store.all('SELECT id,pet,species,owner_name,checkin,checkout,room_id,status,lead_id,lead_reason,lead_locked FROM bookings ORDER BY checkin DESC,id') : [],
-    store.all('SELECT t.*,b.pet,b.room_id,b.status AS booking_status,r.facts,r.staff_id AS recorder FROM tasks t JOIN bookings b ON b.id=t.booking_id LEFT JOIN records r ON r.task_id=t.id WHERE t.day LIKE ? AND '+own+' ORDER BY t.day,t.time,b.pet',month+'-%',...args),
+    privileged ? store.all(`SELECT b.id,pet,species,owner_name,checkin,checkout,room_id,b.status,lead_id,lead_reason,lead_locked,
+      (b.status='confirmed' AND b.lead_locked=1
+        AND EXISTS (SELECT 1 FROM tasks t WHERE t.booking_id=b.id AND t.status='open')
+        AND NOT EXISTS (SELECT 1 FROM tasks t JOIN task_eligible_staff e ON e.task_id=t.id
+          WHERE t.booking_id=b.id AND t.status='open' AND e.staff_id=b.lead_id AND (t.locked=0 OR t.assigned_to=e.staff_id))
+      ) AS lock_conflict FROM bookings b ORDER BY checkin DESC,id`) : [],
+    store.all(`SELECT t.*,b.pet,b.room_id,b.status AS booking_status,r.facts,r.staff_id AS recorder,
+      (t.locked=1 AND t.status='open' AND NOT EXISTS (SELECT 1 FROM task_eligible_staff e
+        WHERE e.task_id=t.id AND e.staff_id=t.assigned_to)) AS lock_conflict
+      FROM tasks t JOIN bookings b ON b.id=t.booking_id LEFT JOIN records r ON r.task_id=t.id
+      WHERE t.day LIKE ? AND `+own+' ORDER BY t.day,t.time,b.pet',month+'-%',...args),
     privileged ? store.all('SELECT * FROM shifts WHERE month=? ORDER BY day,start,staff_id',month) : [],
     privileged ? store.one('SELECT * FROM sync_status WHERE month=?',month) : null,
     privileged ? store.all('SELECT id,name,role,active FROM staff ORDER BY id') : [],
@@ -143,7 +157,7 @@ async function handle(req,env,store,log) {
     manager(actor);
     const {text,lineId}=await readJson(req);
     const body=JSON.stringify({events:[{type:'message',source:{type:'user',userId:clean(lineId,40)||'preview-owner'},
-      webhookEventId:id(),message:{type:'text',text:clean(text,1000)}}]});
+      webhookEventId:id(),timestamp:now(),message:{type:'text',text:clean(text,1000)}}]});
     return webhook(env,store,new Request(req.url,{method:'POST',body,headers:{'X-Line-Signature':await signature(env.LINE_CHANNEL_SECRET,body)}}));
   }
   if (method==='PUT' && (match=path.match(/^\/api\/staff\/([A-Za-z0-9_-]{2,40})$/))) {
@@ -183,7 +197,7 @@ async function handle(req,env,store,log) {
     Object.assign(log,{action:match[2],subject:match[1]});
     manager(actor);
     if (match[2]==='approve') return json(await approve(env,store,req,actor,match[1],(await readJson(req)).version));
-    return json(await send(env,store,actor,match[1]));
+    return json(await send(env,store,req,actor,match[1]));
   } else {
     throw new Problem(404,'找不到 API');
   }

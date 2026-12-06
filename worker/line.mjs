@@ -44,12 +44,14 @@ async function processEvent(env,store,event) {
   const lineId=clean(event.source?.userId,100);
   if (!eventId || !lineId || event.source?.type!=='user' || event.mode==='standby' ||
       event.type!=='message' || event.message?.type!=='text') return null;
+  const eventAt=Number.isSafeInteger(event.timestamp) && event.timestamp>0 ? event.timestamp : 0;
   let saved;
   let duplicate=true;
   for (let attempt=0;attempt<4;attempt++) {
     saved=await store.one('SELECT * FROM line_events WHERE id=?',eventId);
     if (saved) break;
     const prior=await store.one('SELECT * FROM conversations WHERE line_id=?',lineId);
+    if (eventAt && eventAt<(prior?.last_event_at || 0)) return null;
     const previous=JSON.parse(prior?.details || '{}');
     const input=clean(event.message.text,1000);
     const start=/預約|住宿|寄宿/.test(input);
@@ -87,8 +89,10 @@ async function processEvent(env,store,event) {
         store.guard(prior?'SELECT 1 FROM conversations WHERE line_id=? AND version=?':
           'SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM conversations WHERE line_id=?)',lineId,...(prior?[prior.version]:[])),
         store.stmt('INSERT INTO line_events(id,received_at,reply) VALUES (?,?,?)',eventId,now(),reply),
-        store.stmt('INSERT INTO conversations VALUES (?,?,1) ON CONFLICT(line_id) DO UPDATE SET details=excluded.details,version=version+1',
-          lineId,JSON.stringify(next)),
+        store.stmt(`INSERT INTO conversations(line_id,details,version,last_event_at) VALUES (?,?,1,?)
+          ON CONFLICT(line_id) DO UPDATE SET details=excluded.details,version=version+1,
+          last_event_at=MAX(conversations.last_event_at,excluded.last_event_at)`,
+          lineId,JSON.stringify(next),eventAt),
         ...(bookingId ? [store.stmt('INSERT INTO bookings(id,line_id,pet,species,owner_name,checkin,checkout) VALUES (?,?,?,?,?,?,?)',
           bookingId,lineId,details.pet,details.species,details.owner_name,details.checkin,details.checkout),
         store.audit('line','create_booking',bookingId)] : []),

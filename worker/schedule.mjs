@@ -1,4 +1,4 @@
-import {clockPattern, monthPattern, nights, planAssignments, validDate} from './domain.mjs';
+import {candidates, clockPattern, leadCoverage, monthPattern, nights, planAssignments, validDate} from './domain.mjs';
 import {id, isConflict, now, requireThat, Problem, accountId, clean, settings} from './store.mjs';
 
 export const qualificationPattern = /^[\p{L}\p{N}_-]{1,30}$/u;
@@ -31,10 +31,11 @@ async function changeSchedule(store, build) {
   for (let attempt=0; attempt<4; attempt++) {
     const state = await snapshot(store);
     const changes = await build(state);
+    if (!changes) return false;
     try {
       await store.batch([store.guard('SELECT 1 FROM scheduling_revision WHERE id=1 AND version=?',state.version),
         ...changes, bump(store),store.resetGuard()]);
-      return;
+      return true;
     } catch (error) {
       if (!/CHECK constraint failed: ok/.test(error.message)) throw error;
     }
@@ -84,7 +85,6 @@ export async function confirmBooking(store, actor, bookingId, roomId) {
   }
 }
 function shiftsFor(month, rows) {
-  requireThat(monthPattern.test(month),400,'月份格式應為 YYYY-MM');
   requireThat(Array.isArray(rows) && rows.length <= 1900,400,'每月最多匯入 1900 筆班次');
   const keys = new Set();
   return rows.map((row,index) => {
@@ -99,9 +99,13 @@ function shiftsFor(month, rows) {
     return {...row,qualifications:JSON.stringify([...new Set(row.qualifications)].sort())};
   });
 }
-export async function importShifts(store, actor, month, rows) {
-  const shifts = shiftsFor(month,rows);
-  await changeSchedule(store, async state => {
+export async function importShifts(store, actor, month, rows, sourceVersion) {
+  requireThat(monthPattern.test(month),400,'月份格式應為 YYYY-MM');
+  requireThat(Number.isSafeInteger(sourceVersion) && sourceVersion>0,400,'班表缺少有效的來源版本');
+  const applied=await changeSchedule(store, async state => {
+    const previous=await store.one('SELECT source_version FROM sync_status WHERE month=?',month);
+    if (sourceVersion<=previous?.source_version) return null;
+    const shifts=shiftsFor(month,rows);
     const known = new Set((await store.all('SELECT id FROM staff')).map(row => row.id));
     for (const shift of shifts) requireThat(known.has(shift.staff_id),400,'班表含未知員工 ID：'+shift.staff_id);
     const combined = [...state.shifts.filter(row => row.month !== month),...shifts];
@@ -117,15 +121,17 @@ export async function importShifts(store, actor, month, rows) {
       store.stmt('DELETE FROM shifts WHERE month=?',month),
       ...insertions,
       ...assignmentChanges(store,actor,plan),
-      store.stmt('INSERT INTO sync_status VALUES (?,?,NULL) ON CONFLICT(month) DO UPDATE SET imported_at=excluded.imported_at,error=NULL',month,now()),
-      store.audit(actor,'import_shifts',month,JSON.stringify({rows:shifts.length}))
+      store.stmt(`INSERT INTO sync_status(month,imported_at,error,source_version) VALUES (?,?,NULL,?)
+        ON CONFLICT(month) DO UPDATE SET imported_at=excluded.imported_at,error=NULL,source_version=excluded.source_version`,
+        month,now(),sourceVersion),
+      store.audit(actor,'import_shifts',month,JSON.stringify({rows:shifts.length,source_version:sourceVersion}))
     ];
   });
-  return {month,rows:shifts.length};
+  return {month,rows:applied?rows.length:0,ignored:!applied};
 }
 export async function syncError(store, month, error) {
   if (!monthPattern.test(month)) return;
-  await store.run('INSERT INTO sync_status VALUES (?,NULL,?) ON CONFLICT(month) DO UPDATE SET error=excluded.error',
+  await store.run('INSERT INTO sync_status(month,imported_at,error) VALUES (?,NULL,?) ON CONFLICT(month) DO UPDATE SET error=excluded.error',
     month,error instanceof Problem ? error.message : '同步服務沒有回應，請查看 Workers 紀錄');
 }
 export async function changeAssignment(store, actor, type, subject, body) {
@@ -157,6 +163,15 @@ export async function changeAssignment(store, actor, type, subject, body) {
       updates.push(isLead ? store.stmt('UPDATE bookings SET lead_locked=? WHERE id=?',Number(body.locked),subject) :
         store.stmt('UPDATE tasks SET locked=? WHERE id=?',Number(body.locked),subject));
       updates.push(store.audit(actor,body.locked?'lock_'+type:'unlock_'+type,subject));
+    }
+    if (locked && body.locked===false && !reassign) {
+      const stillEligible=isLead ? leadCoverage(subject,state.tasks,state.shifts,state.active).has(assigned) :
+        candidates(row,state.shifts,state.active).includes(assigned);
+      if (!stillEligible) {
+        const target=isLead ? {refreshLeadId:subject,bookings:state.bookings.map(item=>item.id===subject?{...item,lead_locked:0}:item)} :
+          {refreshTaskId:subject,tasks:state.tasks.map(item=>item.id===subject?{...item,locked:0}:item)};
+        updates.push(...assignmentChanges(store,actor,planAssignments({...state,...target})));
+      }
     }
     return updates;
   });

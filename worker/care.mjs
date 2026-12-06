@@ -132,11 +132,14 @@ export async function bookingDraft(store,actor,bookingId,kind,body,preview=false
   return store.one('SELECT * FROM drafts WHERE booking_id=? AND kind=? AND day=?',bookingId,kind,day);
 }
 const mediaKey=(kind,key) => (kind==='pdf'?'documents/':'photos/')+key;
-async function publicLink(env,req,kind,key,expires) {
+function publicBase(env,req) {
   const base=env.PUBLIC_BASE_URL || (env.MODE==='mock' ? new URL(req.url).origin : '');
   const validBase=URL.canParse(base) && (env.MODE==='mock' || new URL(base).protocol==='https:');
   requireThat(validBase && env.MEDIA_SIGNING_SECRET,503,'請設定文件公開網址與簽章密鑰');
-  const url=new URL('/media/'+kind+'/'+key,base);
+  return base;
+}
+async function publicLink(env,req,kind,key,expires) {
+  const url=new URL('/media/'+kind+'/'+key,publicBase(env,req));
   url.searchParams.set('expires',expires);
   url.searchParams.set('signature',await signature(env.MEDIA_SIGNING_SECRET,[kind,key,expires].join('/')));
   return url.href;
@@ -157,32 +160,22 @@ export async function mediaResponse(env,kind,key) {
     'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'
   }});
 }
-const deliveryRow=(store,draftId) => store.one('SELECT d.*,v.retry_key,v.approved_at,v.approved_by,v.status AS delivery_status,v.error,v.payload,b.line_id FROM drafts d JOIN bookings b ON b.id=d.booking_id LEFT JOIN deliveries v ON v.draft_id=d.id WHERE d.id=?',draftId);
+const deliveryRow=(store,draftId) => store.one('SELECT d.*,v.retry_key,v.first_attempt_at,v.status AS delivery_status,v.error,v.payload,b.line_id FROM drafts d JOIN bookings b ON b.id=d.booking_id LEFT JOIN deliveries v ON v.draft_id=d.id WHERE d.id=?',draftId);
 export async function approve(env,store,req,actor,draftId,version) {
   const draft=await deliveryRow(store,draftId);
   requireThat(draft,404,'找不到草稿');
   requireThat(Number.isInteger(version) && version===draft.version,409,'草稿內容已有更新，請重新檢視後核准');
   if (draft.retry_key) return {status:draft.status};
   const approvedAt=now();
-  const expires=approvedAt+sevenDays;
-  const messages=[];
   if (draft.kind==='daily') {
     requireThat([...draft.message].length<=5000,409,'日報超過 LINE 字數上限，請由店長檢查照護紀錄');
-    messages.push({type:'text',text:draft.message});
-    for (const photoId of JSON.parse(draft.photos)) {
-      const link=await publicLink(env,req,'photo',photoId,expires);
-      messages.push({type:'image',originalContentUrl:link,previewImageUrl:link});
-    }
-  } else {
-    const link=await publicLink(env,req,'pdf',draftId,expires);
-    const title=draft.kind==='confirmation'?'預約確認單':'退房照護摘要';
-    messages.push({type:'text',text:'PAWCARE｜'+title+'\n下載連結（7 天內有效）\n'+link});
   }
+  if (draft.kind!=='daily' || JSON.parse(draft.photos).length) publicBase(env,req);
   try {
     await store.batch([
       store.guard("SELECT 1 FROM drafts WHERE id=? AND status='submitted' AND version=?",draftId,version),
       store.stmt('INSERT INTO deliveries(draft_id,retry_key,approved_at,approved_by,payload) VALUES (?,?,?,?,?)',
-        draftId,id(),approvedAt,actor.id,JSON.stringify({to:draft.line_id,messages})),
+        draftId,id(),approvedAt,actor.id,JSON.stringify({to:draft.line_id})),
       store.stmt("UPDATE drafts SET status='approved' WHERE id=?",draftId),store.audit(actor.id,'approve',draftId),store.resetGuard()
     ]);
   } catch (error) {
@@ -193,19 +186,43 @@ export async function approve(env,store,req,actor,draftId,version) {
   }
   return {status:'approved'};
 }
-export async function send(env,store,actor,draftId) {
-  const draft=await deliveryRow(store,draftId);
+async function firstPayload(env,req,draft,expires) {
+  const to=JSON.parse(draft.payload).to;
+  if (draft.kind!=='daily') {
+    const link=await publicLink(env,req,'pdf',draft.id,expires);
+    const title=draft.kind==='confirmation'?'預約確認單':'退房照護摘要';
+    return {to,messages:[{type:'text',text:'PAWCARE｜'+title+'\n下載連結（7 天內有效）\n'+link}]};
+  }
+  const photos=await Promise.all(JSON.parse(draft.photos).map(async photoId=>{
+    const link=await publicLink(env,req,'photo',photoId,expires);
+    return {type:'image',originalContentUrl:link,previewImageUrl:link};
+  }));
+  return {to,messages:[{type:'text',text:draft.message},...photos]};
+}
+async function checkRetryWindow(store,draft) {
+  if (draft.delivery_status!=='uncertain' && (draft.first_attempt_at===null || draft.first_attempt_at+retryWindow>now())) return false;
+  await store.run("UPDATE deliveries SET status='uncertain',error=? WHERE draft_id=? AND status='pending'",
+    '發送結果未知，已超過安全重試期限',draft.id);
+  if ((await deliveryRow(store,draft.id)).delivery_status==='sent') return true;
+  throw new Problem(409,'已超過安全重試期限，請在 LINE 端確認是否已發送');
+}
+export async function send(env,store,req,actor,draftId) {
+  let draft=await deliveryRow(store,draftId);
   requireThat(draft,404,'找不到草稿');
   requireThat(draft.retry_key,409,'需要店長核准後才能發送');
-  if (draft.delivery_status==='sent') return {status:'sent'};
-  if (draft.approved_at+retryWindow<=now()) {
-    await store.run("UPDATE deliveries SET status='uncertain',error=? WHERE draft_id=? AND status='pending'",'已超過這次核准的安全重試期限',draftId);
-    if ((await deliveryRow(store,draftId)).delivery_status==='sent') return {status:'sent'};
-    throw new Problem(409,'已超過安全重試期限，請在 LINE 端確認是否已發送');
-  }
-  const payload=JSON.parse(draft.payload);
+  if (draft.delivery_status==='sent' || await checkRetryWindow(store,draft)) return {status:'sent'};
   try {
+    if (env.MODE!=='mock') requireThat(env.LINE_ACCESS_TOKEN,503,'尚未設定 LINE Token');
     if (draft.kind!=='daily') await env.MEDIA.put(mediaKey('pdf',draftId),makePdf(draft.message),{httpMetadata:{contentType:'application/pdf'}});
+    if (draft.first_attempt_at===null) {
+      const attemptedAt=now();
+      const payload=await firstPayload(env,req,draft,attemptedAt+sevenDays);
+      await store.run(`UPDATE deliveries SET first_attempt_at=?,payload=?,error=NULL
+        WHERE draft_id=? AND status='pending' AND first_attempt_at IS NULL`,attemptedAt,JSON.stringify(payload),draftId);
+      draft=await deliveryRow(store,draftId);
+    }
+    if (draft.delivery_status==='sent' || await checkRetryWindow(store,draft)) return {status:'sent'};
+    const payload=JSON.parse(draft.payload);
     if (env.MODE==='mock') {
       await store.run('INSERT OR IGNORE INTO mock_outbox VALUES (?,?,?)',draft.retry_key,payload.to,JSON.stringify(payload.messages));
       // Simulates LINE accepting a push before the caller loses its response.
@@ -218,6 +235,7 @@ export async function send(env,store,actor,draftId) {
         502,'LINE 發送失敗（HTTP '+response.status+'）');
     }
   } catch (error) {
+    if (error instanceof Problem && error.status===409) throw error;
     const message=error instanceof Problem ? error.message : '發送連線中斷，請在安全期限內用原核准重試';
     await store.run("UPDATE deliveries SET error=? WHERE draft_id=? AND status='pending'",message,draftId);
     if ((await deliveryRow(store,draftId)).delivery_status==='sent') return {status:'sent'};

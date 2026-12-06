@@ -30,9 +30,9 @@ function web(runtime) {
     const cookie=response.headers.get('Set-Cookie').split(';')[0];
     return async (path,method='GET',body,status=200,headers) => (await request(path,{cookie,method,body,headers},status)).result;
   }
-  async function line(text,eventId,lineId='line-customer-1',status=200,valid=true) {
+  async function line(text,eventId,lineId='line-customer-1',status=200,valid=true,timestamp=Date.now()) {
     const body={events:[{type:'message',source:{type:'user',userId:lineId},
-      webhookEventId:eventId,message:{type:'text',text}}]};
+      webhookEventId:eventId,timestamp,message:{type:'text',text}}]};
     const signed=await signature(runtime.env.LINE_CHANNEL_SECRET,JSON.stringify(body));
     return (await request('/api/line/webhook',{method:'POST',body,headers:{'X-Line-Signature':valid?signed:'wrong'}},status)).result;
   }
@@ -45,6 +45,181 @@ const approve=(manager,draft,status)=>manager('/api/drafts/'+draft.id+'/approve'
 const send=(manager,draft,status)=>manager('/api/drafts/'+draft.id+'/send','POST',{},status);
 const sheet='/api/sheets/sync';
 const month='2026-12';
+const shift=(staff_id,day='2026-12-06')=>({staff_id,day,start:'08:00',end:'20:00',qualifications:['basic']});
+const snapshot=(source_version,rows)=>({month,source_version,rows});
+async function confirmedStay(manager,line) {
+  await line('我要預約，毛孩：果果，種類：狗，飼主：陳小姐，入住：2026-12-06，退房：2026-12-07','booking-1');
+  const {bookings:[booking]}=await manager(dash);
+  await manager(asBooking(booking,'confirm'),'POST',{room_id:'D01'});
+  return booking;
+}
+
+test('改密碼會撤銷既有工作階段，並阻止使用舊憑證的進行中登入',async t=>{
+  const runtime=await localRuntime();
+  const {login,call}=web(runtime);
+  const owner=await login('owner');
+  const existing=await login('amy');
+  const db=runtime.env.DB;
+  const prepare=db.prepare;
+  let pause=true,readOld,releaseLogin;
+  const read=new Promise(resolve=>{readOld=resolve;});
+  const released=new Promise(resolve=>{releaseLogin=resolve;});
+  t.mock.method(db,'prepare',sql=>{
+    const stmt=prepare(sql);
+    if (sql!=='SELECT * FROM staff WHERE id=?') return stmt;
+    return {...stmt,bind:(...args)=>{
+      const bound=stmt.bind(...args);
+      if (!pause || args[0]!=='amy') return bound;
+      pause=false;
+      return {...bound,first:async()=>{
+        const row=await bound.first();
+        readOld();
+        await released;
+        return row;
+      }};
+    }};
+  });
+  const oldLogin=call('/api/login',{method:'POST',body:{id:'amy',password:accounts.find(row=>row.id==='amy').password}});
+  await read;
+  const newPassword='local-replacement-password';
+  try {
+    await owner('/api/staff/amy','PUT',{name:'Amy',role:'staff',password:newPassword});
+    await existing(dash,'GET',undefined,401);
+  } finally {
+    releaseLogin();
+  }
+  const denied=await oldLogin;
+  assert.equal(denied.status,401);
+  assert.equal(denied.headers.get('Set-Cookie'),null);
+  const fresh=await call('/api/login',{method:'POST',body:{id:'amy',password:newPassword}});
+  assert.equal(fresh.status,200);
+  runtime.db.close();
+});
+
+test('核准後延遲首次發送會建立新期限，重試保留同一鍵與內容',async t=>{
+  const runtime=await localRuntime(':memory:',{MOCK_TODAY:'2026-12-06'});
+  const {login,line}=web(runtime);
+  const manager=await login('manager');
+  const booking=await confirmedStay(manager,line);
+  const draft=await manager(asBooking(booking,'draft/confirmation'),'POST',{});
+  await approve(manager,draft);
+  runtime.db.prepare('UPDATE deliveries SET approved_at=? WHERE draft_id=?').run(Date.now()-8*86400_000,draft.id);
+  runtime.env.MODE='production';
+  runtime.env.PUBLIC_BASE_URL='https://preview.example.test';
+  runtime.env.LINE_ACCESS_TOKEN='mock-only';
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async (url,options)=>{
+    assert.equal(url,'https://api.line.me/v2/bot/message/push');
+    calls.push({key:options.headers['X-Line-Retry-Key'],body:options.body});
+    if (calls.length===1) throw new Error('mock accepted, response lost');
+    return new Response(null,{status:409,headers:{'x-line-accepted-request-id':'mock-accepted'}});
+  });
+  await send(manager,draft,502);
+  const saved=runtime.db.prepare('SELECT approved_at,first_attempt_at,payload FROM deliveries WHERE draft_id=?').get(draft.id);
+  assert.ok(saved.first_attempt_at>saved.approved_at+7*86400_000);
+  const link=new URL(JSON.parse(saved.payload).messages[0].text.split('\n').at(-1));
+  assert.equal(+link.searchParams.get('expires'),saved.first_attempt_at+7*86400_000);
+  await send(manager,draft);
+  await send(manager,draft);
+  assert.equal(calls.length,2);
+  assert.deepEqual(calls[0],calls[1]);
+
+  const expired=crypto.randomUUID();
+  runtime.db.prepare("INSERT INTO drafts(id,booking_id,kind,day,message,photos,created_by) VALUES (?,?,'checkout','','test','[]','manager')").run(expired,booking.id);
+  const other={id:expired,version:1};
+  await approve(manager,other);
+  runtime.db.prepare('UPDATE deliveries SET first_attempt_at=? WHERE draft_id=?').run(Date.now()-24*3600_000,expired);
+  await send(manager,other,409);
+  assert.equal(runtime.db.prepare('SELECT status FROM deliveries WHERE draft_id=?').get(expired).status,'uncertain');
+  assert.equal(calls.length,2);
+  runtime.db.close();
+});
+
+test('延遲抵達的舊 LINE 業務事件保留較新的日期，重送不重複建單',async ()=>{
+  const runtime=await localRuntime(':memory:',{MOCK_TODAY:'2026-12-06'});
+  const {login,line}=web(runtime);
+  const manager=await login('manager');
+  const customer='mock-line';
+  const event=(message,id,timestamp)=>line(message,id,customer,200,true,timestamp);
+  await event('我要預約，毛孩：小米，種類：貓，飼主：王小明','start',100);
+  await event('入住：2026-12-09','correction',300);
+  const late=await event('入住：2026-12-07','late-original',200);
+  assert.deepEqual(late.results,[]);
+  await event('退房：2026-12-10','completion',400);
+  const replay=await event('退房：2026-12-10','completion',400);
+  assert.equal(replay.results[0].duplicate,true);
+  const {bookings}=await manager(dash);
+  assert.equal(bookings.length,1);
+  assert.equal(bookings[0].checkin,'2026-12-09');
+  runtime.db.close();
+});
+
+test('班表保留鎖定指派，提示班次衝突，解鎖時只重排失效的指派',async ()=>{
+  const runtime=await localRuntime(':memory:',{MOCK_TODAY:'2026-12-06'});
+  const {login,line,request}=web(runtime);
+  const manager=await login('manager');
+  const headers={Authorization:'Bearer '+runtime.env.SHEETS_SECRET};
+  const push=(version,rows)=>request('/api/sheets/import',{method:'POST',headers,body:snapshot(version,rows)});
+  await push(1,[shift('amy')]);
+  const booking=await confirmedStay(manager,line);
+  const {tasks:[task,other]}=await manager(dash);
+  const leadUrl='/api/assignments/lead/'+booking.id;
+  const taskUrl='/api/assignments/task/'+task.id;
+  await manager(leadUrl,'PATCH',{locked:true});
+  await manager(taskUrl,'PATCH',{locked:true});
+  await push(2,[shift('bo')]);
+  let board=await manager(dash);
+  assert.equal(board.bookings[0].lead_id,'amy');
+  assert.equal(board.bookings[0].lock_conflict,1);
+  assert.equal(board.tasks[0].assigned_to,'amy');
+  assert.equal(board.tasks[0].lock_conflict,1);
+  assert.equal(board.tasks[1].assigned_to,'bo');
+  const untouched=board.tasks[1].reason;
+  await manager(taskUrl,'PATCH',{locked:false});
+  await manager(leadUrl,'PATCH',{locked:false});
+  board=await manager(dash);
+  assert.equal(board.tasks[0].assigned_to,'bo');
+  assert.equal(board.tasks[0].lock_conflict,0);
+  assert.equal(board.bookings[0].lead_id,'bo');
+  assert.equal(board.bookings[0].lock_conflict,0);
+  assert.equal(board.tasks[1].reason,untouched);
+  assert.equal(board.tasks[1].id,other.id);
+  await manager(taskUrl,'PATCH',{locked:true});
+  await push(3,[]);
+  await manager(taskUrl,'PATCH',{locked:false});
+  board=await manager(dash);
+  assert.equal(board.tasks[0].assigned_to,null);
+  assert.match(board.tasks[0].reason,/待處理/);
+  runtime.db.close();
+});
+
+test('延遲回傳的手動班表不可覆蓋較新的定時同步或觸發重排',async ()=>{
+  let notify,release;
+  const waiting=new Promise(resolve=>{notify=resolve;});
+  const delayed=new Promise(resolve=>{release=resolve;});
+  const runtime=await localRuntime(':memory:',{MOCK_TODAY:'2026-12-06',
+    MOCK_SHEETS:async()=>{notify(); await delayed; return snapshot(1,[shift('amy')]);}});
+  const {login,line,request}=web(runtime);
+  const manager=await login('manager');
+  await confirmedStay(manager,line);
+  const headers={Authorization:'Bearer '+runtime.env.SHEETS_SECRET};
+  const manual=manager(sheet,'POST',{month});
+  await waiting;
+  try {
+    await request('/api/sheets/import',{method:'POST',headers,body:snapshot(2,[shift('bo')])});
+  } finally {
+    release();
+  }
+  assert.equal((await manual).ignored,true);
+  const duplicate=await request('/api/sheets/import',{method:'POST',headers,body:snapshot(2,[shift('amy')])});
+  assert.equal(duplicate.result.ignored,true);
+  const board=await manager(dash);
+  assert.equal(board.syncStatus.source_version,2);
+  assert.deepEqual(board.shifts.map(row=>row.staff_id),['bo']);
+  assert.ok(board.tasks.every(task=>task.assigned_to==='bo'));
+  assert.equal(board.audit.filter(entry=>entry.action==='import_shifts').length,1);
+  runtime.db.close();
+});
 
 test('跨日住宿從 LINE 預約到圖文日報及兩份文件，含權限、重送、班表重排',async () => {
   const runtime=await localRuntime(':memory:',{MOCK_TODAY:'2026-12-06',MOCK_FAIL_ONCE:'1'});
@@ -115,11 +290,12 @@ test('跨日住宿從 LINE 預約到圖文日報及兩份文件，含權限、�
   const authorization={Authorization:'Bearer '+runtime.env.SHEETS_SECRET};
   const shifts=board.shifts.filter(row=>row.staff_id==='amy').map(row=>({...row,qualifications:JSON.parse(row.qualifications)}));
   await request(importUrl,{method:'POST',body:{month,rows:[]}},401);
-  await request(importUrl,{method:'POST',headers:authorization,body:{month,rows:[{...shifts[0],staff_id:'unknown'}]}},400);
+  const sourceVersion=board.syncStatus.source_version+1;
+  await request(importUrl,{method:'POST',headers:authorization,body:{month,source_version:sourceVersion,rows:[{...shifts[0],staff_id:'unknown'}]}},400);
   const failed=(await manager(dash)).syncStatus;
   assert.ok(failed.imported_at);
   assert.match(failed.error,/未知員工/);
-  await request(importUrl,{method:'POST',headers:authorization,body:{month,rows:shifts.filter(row=>row.day!=='2026-12-07')}});
+  await request(importUrl,{method:'POST',headers:authorization,body:{month,source_version:sourceVersion,rows:shifts.filter(row=>row.day!=='2026-12-07')}});
   board=await manager(dash);
   assert.equal(board.syncStatus.error,null);
   assert.equal(board.tasks.find(t=>t.id===locked.id).assigned_to,'amy');

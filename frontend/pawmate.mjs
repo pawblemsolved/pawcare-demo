@@ -193,7 +193,8 @@ function assignment(type,row) {
   const options=[['','待處理'],...data.team.filter(person=>person.active).map(person=>[person.id,person.name+' · '+person.id])];
   return node('div',{},
     node('p',{},(type==='lead'?'主責人：':'執行人：')+staffName(assigned),' ',locked?pill('已鎖定'):null),
-    muted(reason || '等待分派'),
+    row.lock_conflict?node('p',{class:'warning-text'},'鎖定人員目前無符合資格的班次，請檢查分派。'):
+      muted(reason || '等待分派'),
     assigned?button(locked?'解除鎖定':'鎖定分派',()=>action(()=>api(url,'PATCH',{locked:!locked}),locked?'已解鎖':'已鎖定')):null,
     locked?null:node('details',{},node('summary',{},'改派'),
       controls(form=>action(()=>api(url,'PATCH',{staff_id:value(form,'staff')||null,reason:value(form,'reason')}),'已改派'),
@@ -226,7 +227,8 @@ function roomPage() {
     card('待確認預約',list(pending.map(bookingItem),'目前沒有待確認預約。')),
     card('住宿與房務',list(stays.map(bookingItem),'目前沒有已確認住宿。')),
     card('月班表',node('div',{class:'pm-action'},monthControl(),
-      button('手動同步',()=>action(()=>api('/api/sheets/sync','POST',{month}),result=>'已匯入 '+result.rows+' 筆班次'),'')),
+      button('手動同步',()=>action(()=>api('/api/sheets/sync','POST',{month}),
+        result=>result.ignored?'已保留較新或相同版本的班表':'已匯入 '+result.rows+' 筆班次'),'')),
       muted(status?.imported_at?'上次成功同步 '+fmtTime(status.imported_at):'這個月份尚未同步。'),
       status?.error?node('p',{class:'warning-text'},status.error):null,
       data.shifts.length?table(['日期','員工','班次','資格'],data.shifts.map(shift=>[

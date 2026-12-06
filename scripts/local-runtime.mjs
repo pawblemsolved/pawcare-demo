@@ -50,9 +50,11 @@ function media(db) {
     async delete(key) { db.prepare('DELETE FROM local_media WHERE key=?').run(key); }
   };
 }
+let sampleVersion=0;
 export function sampleFor(month) {
   const last=new Date(Date.UTC(+month.slice(0,4),+month.slice(5),0)).getUTCDate();
-  return {month,rows:Array.from({length:last},(_,index)=>example.rows.map(row=>({
+  sampleVersion=Math.max(Date.now(),sampleVersion+1);
+  return {month,source_version:sampleVersion,rows:Array.from({length:last},(_,index)=>example.rows.map(row=>({
     ...row,day:month+'-'+String(index+1).padStart(2,'0')
   }))).flat()};
 }

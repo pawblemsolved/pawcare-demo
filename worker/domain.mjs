@@ -22,7 +22,16 @@ export function candidates(task, shifts, active) {
   ).map(shift => shift.staff_id);
   return [...new Set(ids)].sort();
 }
-export function planAssignments({bookings, tasks, shifts, previousShifts, active, bookingId, force = false}) {
+export function leadCoverage(bookingId,tasks,shifts,active) {
+  const coverage=new Map();
+  for (const task of tasks.filter(task=>task.booking_id===bookingId && task.status==='open')) {
+    for (const id of candidates(task,shifts,active)) {
+      if (!task.locked || task.assigned_to===id) coverage.set(id,(coverage.get(id)||0)+1);
+    }
+  }
+  return coverage;
+}
+export function planAssignments({bookings, tasks, shifts, previousShifts, active, bookingId, refreshTaskId, refreshLeadId}) {
   const open = task => task.status === 'open';
   const dailyLoad = new Map();
   const leadLoad = new Map();
@@ -30,12 +39,13 @@ export function planAssignments({bookings, tasks, shifts, previousShifts, active
   const key = (task, staff) => task.day + '/' + staff;
   const affected = tasks.filter(task => {
     if (!open(task) || (bookingId && task.booking_id !== bookingId)) return false;
-    if (bookingId || force) return true;
+    if (refreshTaskId || refreshLeadId) return task.id===refreshTaskId;
+    if (bookingId) return true;
     return candidates(task, shifts, active).join(',') !== candidates(task, previousShifts, active).join(',');
   });
   const movable = affected.filter(task => !task.locked);
   const moving = new Set(movable.map(task => task.id));
-  const affectedBookings = new Set(affected.map(task => task.booking_id));
+  const affectedBookings = new Set(refreshLeadId?[refreshLeadId]:refreshTaskId?[]:affected.map(task=>task.booking_id));
   tasks.filter(task => task.assigned_to && !moving.has(task.id))
     .forEach(task => addLoad(dailyLoad,key(task,task.assigned_to)));
   bookings.filter(booking => booking.lead_id && (booking.lead_locked || !affectedBookings.has(booking.id)))
@@ -44,11 +54,7 @@ export function planAssignments({bookings, tasks, shifts, previousShifts, active
   const leads = [];
   const leadByBooking = new Map(bookings.map(booking => [booking.id, booking.lead_id]));
   for (const booking of bookings.filter(item => affectedBookings.has(item.id) && !item.lead_locked)) {
-    const coverage = new Map();
-    for (const task of tasks.filter(task => task.booking_id === booking.id && open(task))) {
-      const ids = task.locked ? candidates(task,shifts,active).filter(id => id === task.assigned_to) : candidates(task,shifts,active);
-      ids.forEach(id => addLoad(coverage,id));
-    }
+    const coverage = leadCoverage(booking.id,tasks,shifts,active);
     const id = [...coverage.keys()].sort((a,b) => coverage.get(b)-coverage.get(a) ||
       (leadLoad.get(a)||0)-(leadLoad.get(b)||0) || a.localeCompare(b))[0] || null;
     if (id) addLoad(leadLoad,id);
