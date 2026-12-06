@@ -1,0 +1,38 @@
+#pawmate-nav .secondary { border: 1px solid #c8d9cd; }
+#pawmate-page { color: #30443b; }
+#pawmate-page h2 { font-size: clamp(25px,4vw,36px); line-height: 1.25; letter-spacing: -.04em; }
+#pawmate-page h3 { font-size: 18px; margin: 0 0 8px; }
+#pawmate-page p { margin: 0 0 10px; }
+#pawmate-page .card { min-width: 0; }
+.pm-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 15px; }
+.pm-header p { color: #56796c; font-weight: 600; }
+.pm-status:not(:empty) { padding: 9px 14px; border: 1px solid #cdddd1; background: #eaf0e9; margin-bottom: 14px; border-radius: 9px; }
+.pm-status.error:not(:empty) { background: #fff1eb; color: #8d3320; border-color: #e6b7a8; }
+.pm-login { max-width: 450px; }
+.pm-action { display: flex; align-items: end; flex-wrap: wrap; gap: 9px; }
+.pm-action > * { margin: 0; }
+.pm-action label { min-width: 135px; flex: 1; }
+.pm-pills { display: grid; grid-template-columns: repeat(auto-fit,minmax(130px,1fr)); gap: 10px; margin-bottom: 16px; }
+.pm-stat { min-width: 0; background: #eaf0e9; border: 1px solid #dce5da; border-radius: 15px; padding: 14px; }
+.pm-stat strong { display: block; font-size: 28px; }
+.pm-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,320px),1fr)); gap: 12px; }
+.pm-item { border: 1px solid #dce5da; border-radius: 13px; padding: 14px; min-width: 0; }
+.pm-item summary { cursor: pointer; font-weight: 650; }
+.pm-item h4 { margin: 0 0 6px; font-size: 17px; }
+.pm-item form, .pm-item details, details.pm-item > :first-child + * { margin-top: 10px; }
+.pm-scroll { overflow-x: auto; }
+.pm-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
+.pm-table th,.pm-table td { padding: 8px 10px; border-bottom: 1px solid #dce5da; vertical-align: top; }
+.pm-table th { background: #eaf0e9; }
+.pm-table td time { white-space: nowrap; }
+.pm-choices { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
+.pm-choice { display: grid; gap: 4px; width: 135px; cursor: pointer; }
+.pm-choice input { width: auto; justify-self: start; }
+.pm-choice img { width: 100%; height: 95px; object-fit: cover; border-radius: 8px; }
+.pm-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,145px),1fr)); gap: 0 10px; }
+.pm-tools { margin-top: 16px; }
+.pm-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pm-inline input { width: auto; }
+.pm-item pre { max-height: 260px; overflow: auto; }
+.pm-page-title { margin-bottom: 18px; }
+@media (max-width: 650px) { .pm-header { display: block; } }

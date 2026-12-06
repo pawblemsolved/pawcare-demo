@@ -1,0 +1,7 @@
+{
+  "month": "2026-12",
+  "rows": [
+    {"staff_id": "amy", "day": "2026-12-06", "start": "08:00", "end": "20:00", "qualifications": ["basic", "medication"]},
+    {"staff_id": "bo", "day": "2026-12-06", "start": "08:00", "end": "20:00", "qualifications": ["basic"]}
+  ]
+}
